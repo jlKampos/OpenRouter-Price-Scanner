@@ -776,3 +776,12 @@ For API documentation and current provider/model information, visit:
 [OpenRouter](https://openrouter.ai/?utm_source=chatgpt.com)
 
 OpenRouter's API documentation and model pages provide the current API usage, authentication, model, and provider information.
+
+
+## Screenshots CMDER
+
+![img1](./imgs/providers_example_1.png)
+
+![img2](./imgs/providers_example_2.png)
+
+![img3](./imgs/providers_example_3.png)
