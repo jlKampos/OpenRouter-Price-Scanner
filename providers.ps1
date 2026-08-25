@@ -1,20 +1,55 @@
 ﻿<#
 .SYNOPSIS
 
-    Lists OpenRouter models/providers, including ZDR filters.
+    Scans OpenRouter models and provider endpoints, including
+    ZDR and provider discount information.
 
 .DESCRIPTION
 
     Uses the OpenRouter API in real time.
 
-    The API key is read from $env:OPENROUTER_API_KEY.
+    The API key is read from:
+
+        $env:OPENROUTER_API_KEY
+
+    The script can:
+
+      - List OpenRouter models and providers
+      - Compare provider pricing
+      - Filter by ZDR
+      - Filter by provider
+      - Filter by minimum context length
+      - Filter by maximum input/output price
+      - Filter coding-oriented models
+      - Detect provider discounts when exposed by the API
+      - Filter discounted endpoints
+      - Export results to CSV
+      - Sort results by price or context
 
     IMPORTANT ABOUT ZDR:
 
       OpenRouter treats Zero Data Retention as a provider policy.
 
-      This script uses a configurable list of providers known to support ZDR
-      and also attempts to detect ZDR indicators provided by the API.
+      The script first attempts to use ZDR information exposed by
+      the endpoint/API and falls back to a configurable provider list.
+
+      Always verify the current provider policy before sending
+      sensitive or confidential data.
+
+    IMPORTANT ABOUT DISCOUNTS:
+
+      The script does NOT assume that a low price is a promotion.
+
+      A provider is marked as discounted only when explicit discount
+      information is available from the API.
+
+      The discount percentage is calculated from:
+
+          discount_to_user
+
+      when that field is exposed by the endpoint.
+
+      OpenRouter promotional pricing can change over time.
 
     PARAMETERS
     ----------
@@ -55,9 +90,21 @@
 
         Filters by part of the model ID/name.
 
+    -DiscountOnly
+
+        Shows only endpoints with an explicit provider discount.
+
+    -MinDiscount
+
+        Minimum discount percentage.
+
+        Example:
+
+          .\providers.ps1 -DiscountOnly -MinDiscount 20
+
     -SortBy
 
-        Total | Input | Output | Context
+        Total | Input | Output | Context | Discount
 
     -Limit
 
@@ -65,11 +112,11 @@
 
     -Csv
 
-        Exports the results to CSV.
+        Exports results to CSV.
 
     -NoEndpoints
 
-        Does not query individual providers.
+        Does not query individual provider endpoints.
 
     EXAMPLES
     --------
@@ -80,22 +127,36 @@
 
       .\providers.ps1 -ZDR -MinContext 1000000
 
+      .\providers.ps1 -DiscountOnly
+
+      .\providers.ps1 -DiscountOnly -MinDiscount 20
+
+      .\providers.ps1 -ZDR -DiscountOnly
+
+      .\providers.ps1 -ZDR -DiscountOnly -MinDiscount 20
+
       .\providers.ps1 -ZDR -OnlyCoding -MinContext 500000
 
       .\providers.ps1 -ZDR -Providers "deepinfra","novita"
 
-      .\providers.ps1 -ZDR -MinContext 1000000 -SortBy Total
-
       .\providers.ps1 -ZDR -MaxInput 0.20 -MaxOutput 0.30
 
-      .\providers.ps1 -ZDR -Csv ".\zdr-models.csv"
+      .\providers.ps1 -ZDR -SortBy Discount
 
-    METRIC
-    ------
+      .\providers.ps1 -ZDR -DiscountOnly -Csv ".\zdr-discounted.csv"
 
-      Total_1M = 1M input + 1M output.
+    METRICS
+    -------
 
-      This is only a simple comparison metric.
+      TotalPer1M = 1M input + 1M output.
+
+      DiscountPercent = provider discount percentage when explicitly
+      available from the API.
+
+      Base prices are reconstructed from the discounted price when
+      possible.
+
+      These metrics are intended for comparison only.
 
 #>
 
@@ -115,7 +176,17 @@ param(
 
     [string]$Model = "",
 
-    [ValidateSet("Total", "Input", "Output", "Context")]
+    [switch]$DiscountOnly,
+
+    [double]$MinDiscount = 0,
+
+    [ValidateSet(
+        "Total",
+        "Input",
+        "Output",
+        "Context",
+        "Discount"
+    )]
     [string]$SortBy = "Total",
 
     [int]$Limit = 30,
@@ -129,6 +200,10 @@ $ErrorActionPreference = "Stop"
 
 $BaseUrl = "https://openrouter.ai/api/v1"
 
+# ================================================================
+# API KEY
+# ================================================================
+
 if (-not $env:OPENROUTER_API_KEY) {
     Write-Error "OPENROUTER_API_KEY is not defined."
     exit 1
@@ -138,15 +213,9 @@ $Headers = @{
     Authorization = "Bearer $($env:OPENROUTER_API_KEY)"
 }
 
-# ----------------------------------------------------------------
-# PROVIDERS KNOWN TO SUPPORT ZERO DATA RETENTION
-#
-# This list is kept separate so it can be easily updated.
-# Provider names/slugs may vary; matching below accepts partial names.
-#
-# Always verify the current policy on OpenRouter before sending
-# sensitive data.
-# ----------------------------------------------------------------
+# ================================================================
+# KNOWN ZDR PROVIDERS
+# ================================================================
 
 $KnownZDRProviders = @(
     "deepinfra",
@@ -166,13 +235,17 @@ $KnownZDRProviders = @(
     "sambanova"
 )
 
+# ================================================================
+# HTTP HELPER
+# ================================================================
+
 function Invoke-OpenRouter {
     param(
         [string]$Uri
     )
 
     try {
-        Invoke-RestMethod `
+        return Invoke-RestMethod `
             -Uri $Uri `
             -Headers $Headers `
             -Method Get `
@@ -184,6 +257,10 @@ function Invoke-OpenRouter {
         return $null
     }
 }
+
+# ================================================================
+# PRICE CONVERSION
+# ================================================================
 
 function Convert-ToPerMillion {
     param(
@@ -210,6 +287,10 @@ function Convert-ToPerMillion {
     return $number * 1000000
 }
 
+# ================================================================
+# SAFE PROPERTY ACCESS
+# ================================================================
+
 function Get-SafeProperty {
     param(
         $Object,
@@ -222,6 +303,7 @@ function Get-SafeProperty {
     }
 
     foreach ($name in $Names) {
+
         $property = $Object.PSObject.Properties[$name]
 
         if ($null -ne $property) {
@@ -231,6 +313,10 @@ function Get-SafeProperty {
 
     return $null
 }
+
+# ================================================================
+# ZDR PROVIDER LIST CHECK
+# ================================================================
 
 function Test-KnownZDRProvider {
     param(
@@ -242,6 +328,7 @@ function Test-KnownZDRProvider {
     $haystack = "$Name $Slug".ToLowerInvariant()
 
     foreach ($provider in $KnownZDRProviders) {
+
         if ($haystack -like "*$($provider.ToLowerInvariant())*") {
             return $true
         }
@@ -250,12 +337,14 @@ function Test-KnownZDRProvider {
     return $false
 }
 
+# ================================================================
+# ZDR API DETECTION
+# ================================================================
+
 function Get-ZDRFromEndpoint {
     param(
         $Endpoint
     )
-
-    # Fields that may appear depending on the API version.
 
     $direct = Get-SafeProperty $Endpoint @(
         "zdr",
@@ -278,6 +367,7 @@ function Get-ZDRFromEndpoint {
     )
 
     if ($privacy) {
+
         $retention = Get-SafeProperty $privacy @(
             "retention",
             "data_retention",
@@ -285,6 +375,7 @@ function Get-ZDRFromEndpoint {
         )
 
         if ($retention) {
+
             $text = ([string]$retention).ToLowerInvariant()
 
             if (
@@ -301,44 +392,143 @@ function Get-ZDRFromEndpoint {
 }
 
 # ================================================================
+# DISCOUNT DETECTION
+# ================================================================
+
+function Get-DiscountInfo {
+    param(
+        $Endpoint
+    )
+
+    # OpenRouter may expose discount_to_user directly on the
+    # provider endpoint.
+
+    $rawDiscount = Get-SafeProperty $Endpoint @(
+        "discount_to_user",
+        "discountToUser"
+    )
+
+    if ($null -eq $rawDiscount) {
+
+        $pricing = Get-SafeProperty $Endpoint @(
+            "pricing"
+        )
+
+        if ($pricing) {
+
+            $rawDiscount = Get-SafeProperty $pricing @(
+                "discount_to_user",
+                "discountToUser"
+            )
+        }
+    }
+
+    if ($null -eq $rawDiscount) {
+
+        return [PSCustomObject]@{
+            HasDiscount = $false
+            Percent     = 0.0
+            Factor      = 1.0
+            Source      = "Not reported by API"
+        }
+    }
+
+    $discount = 0.0
+
+    $ok = [double]::TryParse(
+        [string]$rawDiscount,
+        [Globalization.NumberStyles]::Float,
+        [Globalization.CultureInfo]::InvariantCulture,
+        [ref]$discount
+    )
+
+    if (-not $ok) {
+
+        return [PSCustomObject]@{
+            HasDiscount = $false
+            Percent     = 0.0
+            Factor      = 1.0
+            Source      = "Unrecognized API value"
+        }
+    }
+
+    # Handle either:
+    #
+    #   0.20  -> 20%
+    #
+    # or:
+    #
+    #   20    -> 20%
+    #
+    if ($discount -gt 1.0) {
+        $discount = $discount / 100.0
+    }
+
+    # Keep the value in a valid range.
+
+    if ($discount -lt 0.0) {
+        $discount = 0.0
+    }
+
+    if ($discount -gt 1.0) {
+        $discount = 1.0
+    }
+
+    $percent = $discount * 100.0
+
+    return [PSCustomObject]@{
+        HasDiscount = ($percent -gt 0.0)
+        Percent     = $percent
+        Factor      = (1.0 - $discount)
+        Source      = "API: discount_to_user"
+    }
+}
+
+# ================================================================
 # HEADER
 # ================================================================
 
 Write-Host ""
 
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "       OpenRouter Price Scanner" -ForegroundColor Cyan
+Write-Host "       OpenRouter Price Scanner v2" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 Write-Host ""
 
 Write-Host "Filters:" -ForegroundColor Yellow
 
-Write-Host "  ZDR:          $(if ($ZDR) { 'YES' } else { 'NO' })"
+Write-Host "  ZDR:            $(if ($ZDR) { 'YES' } else { 'NO' })"
 
 if ($Providers.Count -gt 0) {
-    Write-Host "  Providers:    $($Providers -join ', ')"
+    Write-Host "  Providers:      $($Providers -join ', ')"
 }
 else {
-    Write-Host "  Providers:    ALL"
+    Write-Host "  Providers:      ALL"
 }
 
 if ($MinContext -gt 0) {
-    Write-Host "  Min Context:  $("{0:N0}" -f $MinContext)"
+    Write-Host "  Min Context:    $("{0:N0}" -f $MinContext)"
 }
 
 if ($MaxInput -ne [double]::PositiveInfinity) {
-    Write-Host "  Max Input:    `$$MaxInput / 1M"
+    Write-Host "  Max Input:      `$$MaxInput / 1M"
 }
 
 if ($MaxOutput -ne [double]::PositiveInfinity) {
-    Write-Host "  Max Output:   `$$MaxOutput / 1M"
+    Write-Host "  Max Output:     `$$MaxOutput / 1M"
+}
+
+Write-Host "  Discount Only:  $(if ($DiscountOnly) { 'YES' } else { 'NO' })"
+
+if ($MinDiscount -gt 0) {
+    Write-Host "  Min Discount:   $MinDiscount%"
 }
 
 Write-Host ""
 
 # ================================================================
-# GET MODELS
+# FETCH MODELS
 # ================================================================
 
 Write-Host "Fetching model list..." -ForegroundColor DarkGray
@@ -346,30 +536,36 @@ Write-Host "Fetching model list..." -ForegroundColor DarkGray
 $modelsResponse = Invoke-OpenRouter "$BaseUrl/models"
 
 if (-not $modelsResponse) {
+
     Write-Error "Unable to retrieve models."
+
     exit 1
 }
 
 $Models = @($modelsResponse.data)
 
 # ================================================================
-# MODEL FILTERS
+# MODEL FILTER
 # ================================================================
 
 if ($Model) {
+
     $Models = @(
-        $Models | Where-Object {
-            $_.id -like "*$Model*" -or
-            $_.name -like "*$Model*"
-        }
+        $Models |
+            Where-Object {
+                $_.id -like "*$Model*" -or
+                $_.name -like "*$Model*"
+            }
     )
 }
 
 if ($MinContext -gt 0) {
+
     $Models = @(
-        $Models | Where-Object {
-            [int64]$_.context_length -ge $MinContext
-        }
+        $Models |
+            Where-Object {
+                [int64]$_.context_length -ge $MinContext
+            }
     )
 }
 
@@ -379,27 +575,35 @@ if ($OnlyCoding) {
         "code|coder|coding|deepseek|qwen|mimo|gemma|llama|devstral|codestral|glm|gpt"
 
     $Models = @(
-        $Models | Where-Object {
-            "$($_.id) $($_.name)" -match $CodingPattern
-        }
+        $Models |
+            Where-Object {
+                "$($_.id) $($_.name)" -match $CodingPattern
+            }
     )
 }
 
-Write-Host "Models after filters: $($Models.Count)" -ForegroundColor DarkGray
+Write-Host `
+    "Models after filters: $($Models.Count)" `
+    -ForegroundColor DarkGray
 
 Write-Host ""
 
 # ================================================================
-# PROCESS RESULTS
+# RESULT COLLECTION
 # ================================================================
 
 $Results = New-Object System.Collections.Generic.List[object]
 
 $index = 0
 
+# ================================================================
+# MODEL LOOP
+# ================================================================
+
 foreach ($modelItem in $Models) {
 
     # Skip free models.
+
     if ($modelItem.id -like "*:free") {
         continue
     }
@@ -407,20 +611,23 @@ foreach ($modelItem in $Models) {
     $index++
 
     if (($index % 25) -eq 0) {
+
         Write-Host `
             "Processed $index / $($Models.Count)..." `
             -ForegroundColor DarkGray
     }
 
     # ============================================================
-    # NO ENDPOINTS MODE
+    # NO ENDPOINT MODE
     # ============================================================
 
     if ($NoEndpoints) {
 
-        $input = Convert-ToPerMillion $modelItem.pricing.prompt
+        $input = Convert-ToPerMillion `
+            $modelItem.pricing.prompt
 
-        $output = Convert-ToPerMillion $modelItem.pricing.completion
+        $output = Convert-ToPerMillion `
+            $modelItem.pricing.completion
 
         if ($null -eq $input -or $null -eq $output) {
             continue
@@ -430,22 +637,40 @@ foreach ($modelItem in $Models) {
             continue
         }
 
-        # Without endpoints, provider/ZDR cannot be identified reliably.
-        if ($ZDR -or $Providers.Count -gt 0) {
+        # Provider/ZDR/discount information is unavailable without
+        # querying individual endpoints.
+
+        if (
+            $ZDR -or
+            $Providers.Count -gt 0 -or
+            $DiscountOnly -or
+            $MinDiscount -gt 0
+        ) {
             continue
         }
 
         $Results.Add(
             [PSCustomObject]@{
-                Model       = $modelItem.id
-                Provider    = "(model default)"
-                Context     = [int64]$modelItem.context_length
-                InputPer1M  = [double]$input
-                OutputPer1M = [double]$output
-                TotalPer1M  = [double]($input + $output)
-                ZDR         = "UNKNOWN"
-                ZDRSource   = "NoEndpoints"
-                Endpoint    = ""
+                Model              = $modelItem.id
+                Provider           = "(model default)"
+                Context            = [int64]$modelItem.context_length
+
+                InputPer1M         = [double]$input
+                OutputPer1M        = [double]$output
+                TotalPer1M         = [double]($input + $output)
+
+                BaseInputPer1M     = $null
+                BaseOutputPer1M    = $null
+                BaseTotalPer1M     = $null
+
+                DiscountPercent    = 0.0
+                Discounted         = "UNKNOWN"
+                DiscountSource     = "NoEndpoints"
+
+                ZDR                = "UNKNOWN"
+                ZDRSource          = "NoEndpoints"
+
+                Endpoint           = ""
             }
         )
 
@@ -465,18 +690,22 @@ foreach ($modelItem in $Models) {
     $author = [uri]::EscapeDataString($parts[0])
     $slug = [uri]::EscapeDataString($parts[1])
 
-    $endpointUrl = "$BaseUrl/models/$author/$slug/endpoints"
+    $endpointUrl =
+        "$BaseUrl/models/$author/$slug/endpoints"
 
-    $endpointResponse = Invoke-OpenRouter $endpointUrl
+    $endpointResponse =
+        Invoke-OpenRouter $endpointUrl
 
     if (-not $endpointResponse) {
         continue
     }
 
-    $Endpoints = @($endpointResponse.data.endpoints)
+    $Endpoints = @(
+        $endpointResponse.data.endpoints
+    )
 
     # ============================================================
-    # PROCESS ENDPOINTS
+    # ENDPOINT LOOP
     # ============================================================
 
     foreach ($endpoint in $Endpoints) {
@@ -485,30 +714,42 @@ foreach ($modelItem in $Models) {
         # Provider information
         # --------------------------------------------------------
 
-        $providerName = Get-SafeProperty $endpoint @(
-            "provider_name",
-            "provider",
-            "name"
-        )
-
-        $providerSlug = Get-SafeProperty $endpoint @(
-            "provider_slug",
-            "provider_id",
-            "slug"
-        )
-
-        if (-not $providerName -and $endpoint.provider_info) {
-            $providerName = Get-SafeProperty $endpoint.provider_info @(
-                "display_name",
+        $providerName =
+            Get-SafeProperty $endpoint @(
+                "provider_name",
+                "provider",
                 "name"
             )
+
+        $providerSlug =
+            Get-SafeProperty $endpoint @(
+                "provider_slug",
+                "provider_id",
+                "slug"
+            )
+
+        if (
+            -not $providerName -and
+            $endpoint.provider_info
+        ) {
+
+            $providerName =
+                Get-SafeProperty $endpoint.provider_info @(
+                    "display_name",
+                    "name"
+                )
         }
 
-        if (-not $providerSlug -and $endpoint.provider_info) {
-            $providerSlug = Get-SafeProperty $endpoint.provider_info @(
-                "slug",
-                "id"
-            )
+        if (
+            -not $providerSlug -and
+            $endpoint.provider_info
+        ) {
+
+            $providerSlug =
+                Get-SafeProperty $endpoint.provider_info @(
+                    "slug",
+                    "id"
+                )
         }
 
         # --------------------------------------------------------
@@ -521,13 +762,18 @@ foreach ($modelItem in $Models) {
 
             foreach ($wanted in $Providers) {
 
-                if (
+                $slugMatch =
                     ([string]$providerSlug -ieq $wanted) -or
+                    ([string]$providerSlug -like "*$wanted*")
+
+                $nameMatch =
                     ([string]$providerName -ieq $wanted) -or
-                    ([string]$providerSlug -like "*$wanted*") -or
                     ([string]$providerName -like "*$wanted*")
-                ) {
+
+                if ($slugMatch -or $nameMatch) {
+
                     $matched = $true
+
                     break
                 }
             }
@@ -541,7 +787,10 @@ foreach ($modelItem in $Models) {
         # Pricing
         # --------------------------------------------------------
 
-        $pricing = $endpoint.pricing
+        $pricing =
+            Get-SafeProperty $endpoint @(
+                "pricing"
+            )
 
         if (-not $pricing) {
             $pricing = $modelItem.pricing
@@ -551,37 +800,108 @@ foreach ($modelItem in $Models) {
             continue
         }
 
-        $input = Convert-ToPerMillion (
-            Get-SafeProperty $pricing @(
-                "prompt",
-                "input"
+        $input =
+            Convert-ToPerMillion (
+                Get-SafeProperty $pricing @(
+                    "prompt",
+                    "input"
+                )
             )
-        )
 
-        $output = Convert-ToPerMillion (
-            Get-SafeProperty $pricing @(
-                "completion",
-                "output"
+        $output =
+            Convert-ToPerMillion (
+                Get-SafeProperty $pricing @(
+                    "completion",
+                    "output"
+                )
             )
-        )
 
-        if ($null -eq $input -or $null -eq $output) {
+        if (
+            $null -eq $input -or
+            $null -eq $output
+        ) {
             continue
         }
 
-        if ($input -gt $MaxInput -or $output -gt $MaxOutput) {
+        # --------------------------------------------------------
+        # Discount detection
+        # --------------------------------------------------------
+
+        $discountInfo =
+            Get-DiscountInfo $endpoint
+
+        $discountPercent =
+            [double]$discountInfo.Percent
+
+        $discounted =
+            [bool]$discountInfo.HasDiscount
+
+        $discountSource =
+            [string]$discountInfo.Source
+
+        # --------------------------------------------------------
+        # Discount filter
+        # --------------------------------------------------------
+
+        if ($DiscountOnly -and -not $discounted) {
             continue
+        }
+
+        if (
+            $MinDiscount -gt 0 -and
+            $discountPercent -lt $MinDiscount
+        ) {
+            continue
+        }
+
+        # --------------------------------------------------------
+        # Current price filter
+        # --------------------------------------------------------
+
+        if (
+            $input -gt $MaxInput -or
+            $output -gt $MaxOutput
+        ) {
+            continue
+        }
+
+        # --------------------------------------------------------
+        # Calculate base price
+        # --------------------------------------------------------
+
+        $baseInput = $null
+        $baseOutput = $null
+        $baseTotal = $null
+
+        if (
+            $discounted -and
+            $discountInfo.Factor -gt 0
+        ) {
+
+            $baseInput =
+                [double]$input /
+                [double]$discountInfo.Factor
+
+            $baseOutput =
+                [double]$output /
+                [double]$discountInfo.Factor
+
+            $baseTotal =
+                [double]$baseInput +
+                [double]$baseOutput
         }
 
         # --------------------------------------------------------
         # Determine ZDR
         # --------------------------------------------------------
 
-        $endpointZdr = Get-ZDRFromEndpoint $endpoint
+        $endpointZdr =
+            Get-ZDRFromEndpoint $endpoint
 
-        $knownZdrProvider = Test-KnownZDRProvider `
-            -Name ([string]$providerName) `
-            -Slug ([string]$providerSlug)
+        $knownZdrProvider =
+            Test-KnownZDRProvider `
+                -Name ([string]$providerName) `
+                -Slug ([string]$providerSlug)
 
         if ($endpointZdr -eq $true) {
 
@@ -611,12 +931,15 @@ foreach ($modelItem in $Models) {
         # ZDR filter
         # --------------------------------------------------------
 
-        if ($ZDR -and -not $isZdr) {
+        if (
+            $ZDR -and
+            -not $isZdr
+        ) {
             continue
         }
 
         # --------------------------------------------------------
-        # Result
+        # Provider display name
         # --------------------------------------------------------
 
         if ($providerName) {
@@ -626,24 +949,94 @@ foreach ($modelItem in $Models) {
             $displayProvider = [string]$providerSlug
         }
 
-        $endpointId = [string](
-            Get-SafeProperty $endpoint @(
-                "endpoint_id",
-                "id"
+        # --------------------------------------------------------
+        # Endpoint ID
+        # --------------------------------------------------------
+
+        $endpointId =
+            [string](
+                Get-SafeProperty $endpoint @(
+                    "endpoint_id",
+                    "id"
+                )
             )
-        )
+
+        # --------------------------------------------------------
+        # Add result
+        # --------------------------------------------------------
 
         $Results.Add(
             [PSCustomObject]@{
-                Model       = $modelItem.id
-                Provider    = $displayProvider
-                Context     = [int64]$modelItem.context_length
-                InputPer1M  = [double]$input
-                OutputPer1M = [double]$output
-                TotalPer1M  = [double]($input + $output)
-                ZDR         = if ($isZdr) { "YES" } else { "NO" }
-                ZDRSource   = $zdrSource
-                Endpoint    = $endpointId
+
+                Model =
+                    $modelItem.id
+
+                Provider =
+                    $displayProvider
+
+                Context =
+                    [int64]$modelItem.context_length
+
+                InputPer1M =
+                    [double]$input
+
+                OutputPer1M =
+                    [double]$output
+
+                TotalPer1M =
+                    [double]($input + $output)
+
+                BaseInputPer1M =
+                    if ($null -ne $baseInput) {
+                        [double]$baseInput
+                    }
+                    else {
+                        $null
+                    }
+
+                BaseOutputPer1M =
+                    if ($null -ne $baseOutput) {
+                        [double]$baseOutput
+                    }
+                    else {
+                        $null
+                    }
+
+                BaseTotalPer1M =
+                    if ($null -ne $baseTotal) {
+                        [double]$baseTotal
+                    }
+                    else {
+                        $null
+                    }
+
+                DiscountPercent =
+                    [double]$discountPercent
+
+                Discounted =
+                    if ($discounted) {
+                        "YES"
+                    }
+                    else {
+                        "NO"
+                    }
+
+                DiscountSource =
+                    $discountSource
+
+                ZDR =
+                    if ($isZdr) {
+                        "YES"
+                    }
+                    else {
+                        "NO"
+                    }
+
+                ZDRSource =
+                    $zdrSource
+
+                Endpoint =
+                    $endpointId
             }
         )
     }
@@ -657,76 +1050,156 @@ switch ($SortBy) {
 
     "Input" {
 
-        $Sorted = $Results |
-            Sort-Object InputPer1M, OutputPer1M
+        $Sorted =
+            $Results |
+            Sort-Object `
+                InputPer1M,
+                OutputPer1M
     }
 
     "Output" {
 
-        $Sorted = $Results |
-            Sort-Object OutputPer1M, InputPer1M
+        $Sorted =
+            $Results |
+            Sort-Object `
+                OutputPer1M,
+                InputPer1M
     }
 
     "Context" {
 
-        $Sorted = $Results |
+        $Sorted =
+            $Results |
             Sort-Object `
                 @{ Expression = "Context"; Descending = $true },
                 @{ Expression = "TotalPer1M"; Descending = $false }
     }
 
+    "Discount" {
+
+        $Sorted =
+            $Results |
+            Sort-Object `
+                @{ Expression = "DiscountPercent"; Descending = $true },
+                TotalPer1M
+    }
+
     default {
 
-        $Sorted = $Results |
-            Sort-Object TotalPer1M, OutputPer1M
+        $Sorted =
+            $Results |
+            Sort-Object `
+                TotalPer1M,
+                OutputPer1M
     }
 }
 
+# ================================================================
+# LIMIT
+# ================================================================
+
 $Sorted = @(
-    $Sorted | Select-Object -First $Limit
+    $Sorted |
+    Select-Object -First $Limit
 )
 
 # ================================================================
-# DISPLAY RESULTS
+# RESULTS HEADER
 # ================================================================
 
 Write-Host ""
 
 Write-Host "==============================================" -ForegroundColor Green
-Write-Host "Results: $($Sorted.Count)" -ForegroundColor Green
+
+Write-Host `
+    "Results: $($Sorted.Count)" `
+    -ForegroundColor Green
+
 Write-Host "==============================================" -ForegroundColor Green
 
 Write-Host ""
 
 if ($Sorted.Count -eq 0) {
 
-    Write-Warning "No model/provider matches the specified filters."
+    Write-Warning `
+        "No model/provider matches the specified filters."
 
     exit 0
 }
 
-$Display = $Sorted | ForEach-Object {
+# ================================================================
+# DISPLAY
+# ================================================================
 
-    [PSCustomObject]@{
-        Model = $_.Model
+$Display =
+    $Sorted |
+    ForEach-Object {
 
-        Provider = $_.Provider
+        [PSCustomObject]@{
 
-        Context = "{0:N0}" -f $_.Context
+            Model =
+                $_.Model
 
-        Input_M = '$' + ("{0:N4}" -f $_.InputPer1M)
+            Provider =
+                $_.Provider
 
-        Output_M = '$' + ("{0:N4}" -f $_.OutputPer1M)
+            ZDR =
+                $_.ZDR
 
-        Total_M = '$' + ("{0:N4}" -f $_.TotalPer1M)
+            ZDR_Source =
+                $_.ZDRSource
 
-        ZDR = $_.ZDR
+            Context =
+                "{0:N0}" -f $_.Context
 
-        ZDR_Source = $_.ZDRSource
+            Input_M =
+                '$' + (
+                    "{0:N4}" -f $_.InputPer1M
+                )
+
+            Output_M =
+                '$' + (
+                    "{0:N4}" -f $_.OutputPer1M
+                )
+
+            Total_M =
+                '$' + (
+                    "{0:N4}" -f $_.TotalPer1M
+                )
+
+            Discount =
+                "{0:N1}%" -f $_.DiscountPercent
+
+            Discounted =
+                $_.Discounted
+
+            Base_Input_M =
+                if ($null -ne $_.BaseInputPer1M) {
+                    '$' + (
+                        "{0:N4}" -f $_.BaseInputPer1M
+                    )
+                }
+                else {
+                    "-"
+                }
+
+            Base_Output_M =
+                if ($null -ne $_.BaseOutputPer1M) {
+                    '$' + (
+                        "{0:N4}" -f $_.BaseOutputPer1M
+                    )
+                }
+                else {
+                    "-"
+                }
+
+            Discount_Source =
+                $_.DiscountSource
+        }
     }
-}
 
-$Display | Format-Table -AutoSize
+$Display |
+    Format-Table -AutoSize -Wrap
 
 # ================================================================
 # CSV EXPORT
@@ -742,7 +1215,9 @@ if ($Csv) {
 
     Write-Host ""
 
-    Write-Host "CSV saved to:" -ForegroundColor Green
+    Write-Host `
+        "CSV saved to:" `
+        -ForegroundColor Green
 
     Write-Host $Csv
 }
@@ -754,9 +1229,13 @@ if ($Csv) {
 Write-Host ""
 
 Write-Host `
-    "NOTE: ZDR may depend on the provider's current policy." `
+    "NOTE: ZDR depends on the provider's current policy." `
     -ForegroundColor DarkGray
 
 Write-Host `
-    "Verify the current policy on OpenRouter before using sensitive data." `
+    "Discounts are only marked when explicit discount information is available from the API." `
+    -ForegroundColor DarkGray
+
+Write-Host `
+    "Verify current OpenRouter/provider pricing and privacy policies before using sensitive data." `
     -ForegroundColor DarkGray

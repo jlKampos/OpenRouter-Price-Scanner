@@ -1,10 +1,10 @@
 # OpenRouter Provider & Price Scanner
 
-A PowerShell utility for discovering and comparing **OpenRouter models and provider endpoints**, with support for pricing filters, context-length filters, provider filtering, coding-model filtering, CSV export, and **Zero Data Retention (ZDR)** detection.
+A PowerShell utility for discovering and comparing **OpenRouter models and provider endpoints** in real time.
 
-The script queries the OpenRouter API in real time and can inspect individual model endpoints to determine which providers are available for each model.
+The script queries the OpenRouter API and can inspect individual model endpoints to determine provider availability, pricing, ZDR status, and explicit provider discount information when available.
 
-> **Important:** ZDR information can change depending on the provider's current data-retention policy. Do not assume that a provider is permanently ZDR-compliant. Always verify the current policy before sending sensitive or confidential data.
+> **Important:** ZDR and pricing information can change depending on the provider's current policies and OpenRouter's API data. Do not assume that a provider is permanently ZDR-compliant or that a reported discount is permanent. Always verify the current provider policy and pricing before using sensitive or confidential data.
 
 ---
 
@@ -13,12 +13,16 @@ The script queries the OpenRouter API in real time and can inspect individual mo
 * Query OpenRouter's model catalog in real time
 * Inspect individual provider endpoints
 * Display input and output prices per 1M tokens
-* Calculate a simple combined `TotalPer1M` metric
+* Calculate a simple `TotalPer1M` comparison metric
+* Show estimated base pricing when an explicit discount is available
+* Detect provider discounts when explicitly reported by the API
 * Filter by Zero Data Retention (ZDR)
 * Filter by specific providers
 * Filter by minimum context length
 * Filter by maximum input price
 * Filter by maximum output price
+* Filter by minimum discount percentage
+* Show only discounted endpoints
 * Filter models commonly used for coding
 * Search models by ID or name
 * Sort by:
@@ -27,6 +31,7 @@ The script queries the OpenRouter API in real time and can inspect individual mo
   * Input price
   * Output price
   * Context length
+  * Discount
 * Limit the number of displayed results
 * Export results to CSV
 * Optionally skip endpoint queries with `-NoEndpoints`
@@ -35,6 +40,7 @@ The script queries the OpenRouter API in real time and can inspect individual mo
 
 ## Requirements
 
+* Windows
 * Windows PowerShell 5.1 or PowerShell 7+
 * An OpenRouter API key
 * Internet access
@@ -46,7 +52,7 @@ The script uses the OpenRouter API base URL:
 https://openrouter.ai/api/v1
 ```
 
-OpenRouter uses Bearer authentication with the API key.
+Authentication is performed using a Bearer token.
 
 ---
 
@@ -69,7 +75,7 @@ providers.ps1
 
 ---
 
-## API Key Configuration
+# API Key Configuration
 
 The script expects the following environment variable:
 
@@ -77,21 +83,25 @@ The script expects the following environment variable:
 OPENROUTER_API_KEY
 ```
 
-The script does **not** contain the API key directly. It reads the key from the environment:
+The script does **not** contain the API key directly. It reads the key from:
 
 ```powershell
 $env:OPENROUTER_API_KEY
 ```
 
-This is preferable to hard-coding the secret into the script or committing it to Git.
+This avoids hard-coding the secret into the script.
 
-### 1. Create an OpenRouter API Key
+---
+
+## 1. Create an OpenRouter API Key
 
 Create an API key from your OpenRouter account.
 
-OpenRouter's documentation shows the API key being provided through the `OPENROUTER_API_KEY` environment variable.
+Keep the key private and never commit it to GitHub.
 
-### 2. Set the API key for the current PowerShell session
+---
+
+## 2. Set the API Key for the Current PowerShell Session
 
 Run:
 
@@ -99,19 +109,24 @@ Run:
 $env:OPENROUTER_API_KEY = "sk-or-v1-xxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
-Then verify that it is set:
+Verify that the variable is configured:
 
 ```powershell
 if ($env:OPENROUTER_API_KEY) {
     Write-Host "OPENROUTER_API_KEY is configured."
 }
+else {
+    Write-Host "OPENROUTER_API_KEY is NOT configured."
+}
 ```
 
-Do **not** print the actual API key to the terminal or include it in screenshots, logs, commits, or documentation.
+Do **not** print the actual key to the terminal or include it in screenshots, logs, commits, issues, or documentation.
 
-### 3. Make the API key persistent on Windows
+---
 
-If you want the variable to remain available after closing PowerShell:
+## 3. Make the API Key Persistent on Windows
+
+To make the environment variable available to future PowerShell sessions:
 
 ```powershell
 [Environment]::SetEnvironmentVariable(
@@ -126,16 +141,16 @@ Close and reopen PowerShell afterwards.
 Verify:
 
 ```powershell
-$env:OPENROUTER_API_KEY
+if ($env:OPENROUTER_API_KEY) {
+    Write-Host "OPENROUTER_API_KEY is configured."
+}
 ```
 
-You should see the key value.
-
-> **Security recommendation:** For normal usage, avoid storing secrets directly in scripts. If you use Git, never commit your API key.
+> **Security recommendation:** Never store your API key directly inside `providers.ps1` or commit it to a repository.
 
 ---
 
-## Running the Script
+# Running the Script
 
 Basic usage:
 
@@ -143,9 +158,13 @@ Basic usage:
 .\providers.ps1
 ```
 
-If PowerShell blocks script execution, you may need to adjust your execution policy.
+If the script has been added to your PowerShell profile or command path, you can also run:
 
-For example, for the current PowerShell process only:
+```powershell
+providers
+```
+
+If PowerShell blocks local script execution, you may need to allow scripts for the current process:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -161,38 +180,39 @@ Then run:
 
 # Usage
 
-## List all available models/providers
+## List Models and Providers
 
 ```powershell
 .\providers.ps1
 ```
 
-This queries OpenRouter for the available models and their provider endpoints.
+This queries OpenRouter for available models and provider endpoints.
 
 ---
 
-## Show only ZDR providers
+# ZDR Filtering
+
+Use:
 
 ```powershell
 .\providers.ps1 -ZDR
 ```
 
-This filters the results to providers identified as ZDR by either:
+This filters the output to endpoints considered Zero Data Retention.
 
-1. ZDR information returned by the API, or
-2. the script's configurable known-provider list.
+The script attempts to determine ZDR status from endpoint/API information first. When explicit API information is unavailable, it can fall back to the configurable known-provider list.
 
 ---
 
-## Minimum context length
+## Minimum Context
 
-For example, only show models with at least 1,000,000 tokens of context:
+For example, find ZDR endpoints with at least 1,000,000 tokens of context:
 
 ```powershell
 .\providers.ps1 -ZDR -MinContext 1000000
 ```
 
-You can use any positive token count:
+Or without ZDR:
 
 ```powershell
 .\providers.ps1 -MinContext 500000
@@ -200,9 +220,9 @@ You can use any positive token count:
 
 ---
 
-## Filter by provider
+# Provider Filtering
 
-You can specify one or more providers:
+Filter by one provider:
 
 ```powershell
 .\providers.ps1 -Providers "deepinfra"
@@ -214,9 +234,9 @@ Multiple providers:
 .\providers.ps1 -Providers "deepinfra","novita"
 ```
 
-Provider matching accepts exact matches and partial matches.
+Provider matching accepts exact and partial matches.
 
-For example:
+Example:
 
 ```powershell
 .\providers.ps1 -Providers "fireworks"
@@ -224,17 +244,17 @@ For example:
 
 ---
 
-## Combine ZDR and provider filters
+## Combine Provider and ZDR Filters
 
 ```powershell
 .\providers.ps1 -ZDR -Providers "deepinfra","novita"
 ```
 
-This returns only results matching the requested providers and the ZDR filter.
+Only endpoints matching the requested providers and ZDR filter are returned.
 
 ---
 
-## Coding models only
+# Coding Models
 
 Use:
 
@@ -242,13 +262,13 @@ Use:
 .\providers.ps1 -OnlyCoding
 ```
 
-Combine it with ZDR and context filtering:
+Combine with ZDR and context filtering:
 
 ```powershell
 .\providers.ps1 -ZDR -OnlyCoding -MinContext 500000
 ```
 
-The coding filter searches model IDs and names for common coding-related families and keywords, including:
+The coding filter checks model IDs and names for common coding-related families and keywords such as:
 
 ```text
 code
@@ -265,11 +285,15 @@ glm
 gpt
 ```
 
+This is a heuristic filter and is not an official OpenRouter model classification.
+
 ---
 
-## Search for a specific model
+# Model Search
 
-Use the `-Model` parameter:
+Use `-Model` to search for part of a model ID or name.
+
+Example:
 
 ```powershell
 .\providers.ps1 -Model "deepseek"
@@ -285,7 +309,7 @@ The search checks both the model ID and model name.
 
 ---
 
-## Maximum input price
+# Input Price Filter
 
 Set the maximum input price per 1M tokens:
 
@@ -293,7 +317,7 @@ Set the maximum input price per 1M tokens:
 .\providers.ps1 -MaxInput 0.20
 ```
 
-For example:
+Example:
 
 ```powershell
 .\providers.ps1 -ZDR -MaxInput 0.20
@@ -301,7 +325,7 @@ For example:
 
 ---
 
-## Maximum output price
+# Output Price Filter
 
 Set the maximum output price per 1M tokens:
 
@@ -309,11 +333,130 @@ Set the maximum output price per 1M tokens:
 .\providers.ps1 -MaxOutput 0.30
 ```
 
-You can combine both:
+Combine both:
 
 ```powershell
 .\providers.ps1 -ZDR -MaxInput 0.20 -MaxOutput 0.30
 ```
+
+Prices are expressed in:
+
+```text
+USD per 1 million tokens
+```
+
+---
+
+# Discounts
+
+The script can detect provider discounts when explicit discount information is available from the OpenRouter API.
+
+Use:
+
+```powershell
+.\providers.ps1 -DiscountOnly
+```
+
+to return only endpoints with an explicitly detected discount.
+
+---
+
+## Minimum Discount
+
+Use:
+
+```powershell
+.\providers.ps1 -DiscountOnly -MinDiscount 20
+```
+
+This returns endpoints with:
+
+```text
+Discount >= 20%
+```
+
+---
+
+## ZDR + Discount
+
+Combine both filters:
+
+```powershell
+.\providers.ps1 -ZDR -DiscountOnly
+```
+
+Or:
+
+```powershell
+.\providers.ps1 -ZDR -DiscountOnly -MinDiscount 20
+```
+
+With a large context requirement:
+
+```powershell
+.\providers.ps1 -ZDR -DiscountOnly -MinDiscount 20 -MinContext 1000000
+```
+
+---
+
+# Discount Information
+
+The output can include:
+
+```text
+Discount
+Discounted
+Discount_Source
+```
+
+Example:
+
+```text
+Discount  Discounted  Discount_Source
+--------  ----------  ----------------
+40.0%     YES         API: discount_to_user
+0.0%      NO          Not reported by API
+```
+
+The script deliberately does **not** assume that a low price is a promotion.
+
+A model being inexpensive does not automatically mean that it is discounted.
+
+A discount is only considered confirmed when explicit discount information is available from the API.
+
+---
+
+# Base Pricing
+
+When an explicit provider discount is available, the script can estimate the original pre-discount price.
+
+Output fields include:
+
+```text
+Base_Input_M
+Base_Output_M
+Base_Total_M
+```
+
+For example, if the current input price is:
+
+```text
+$0.10 / 1M
+```
+
+and the reported discount is:
+
+```text
+50%
+```
+
+the estimated base price is:
+
+```text
+$0.20 / 1M
+```
+
+These base prices are calculated estimates and should be treated accordingly.
 
 ---
 
@@ -326,41 +469,54 @@ Total
 Input
 Output
 Context
+Discount
 ```
 
-### Sort by total price
+## Total price
 
 ```powershell
-.\providers.ps1 -ZDR -SortBy Total
+.\providers.ps1 -SortBy Total
 ```
 
 This is the default.
 
-### Sort by input price
+## Input price
 
 ```powershell
-.\providers.ps1 -ZDR -SortBy Input
+.\providers.ps1 -SortBy Input
 ```
 
-### Sort by output price
+## Output price
 
 ```powershell
-.\providers.ps1 -ZDR -SortBy Output
+.\providers.ps1 -SortBy Output
 ```
 
-### Sort by context length
+## Context length
 
 ```powershell
-.\providers.ps1 -ZDR -SortBy Context
+.\providers.ps1 -SortBy Context
 ```
 
 Context is sorted from largest to smallest.
 
+## Discount
+
+```powershell
+.\providers.ps1 -SortBy Discount
+```
+
+Highest discounts are shown first.
+
 ---
 
-# Limit Results
+# Result Limit
 
-The default limit is **30 results**.
+The default result limit is:
+
+```text
+30
+```
 
 Change it with:
 
@@ -368,7 +524,7 @@ Change it with:
 .\providers.ps1 -Limit 50
 ```
 
-For example:
+Example:
 
 ```powershell
 .\providers.ps1 -ZDR -MinContext 1000000 -Limit 100
@@ -378,67 +534,74 @@ For example:
 
 # CSV Export
 
-Export the results to a CSV file:
+Export results to CSV:
 
 ```powershell
 .\providers.ps1 -ZDR -Csv ".\zdr-models.csv"
 ```
 
-You can combine CSV export with other filters:
+Discount example:
 
 ```powershell
-.\providers.ps1 `
-    -ZDR `
-    -OnlyCoding `
-    -MinContext 1000000 `
-    -SortBy Total `
-    -Limit 100 `
-    -Csv ".\coding-zdr-models.csv"
+.\providers.ps1 -DiscountOnly -Csv ".\discounted-models.csv"
 ```
 
-The CSV contains fields including:
+Combined example:
 
-* `Model`
-* `Provider`
-* `Context`
-* `InputPer1M`
-* `OutputPer1M`
-* `TotalPer1M`
-* `ZDR`
-* `ZDRSource`
-* `Endpoint`
+```powershell
+.\providers.ps1 -ZDR -DiscountOnly -MinDiscount 20 -Csv ".\zdr-discounted.csv"
+```
+
+The CSV contains the complete result objects, including:
+
+```text
+Model
+Provider
+Context
+InputPer1M
+OutputPer1M
+TotalPer1M
+BaseInputPer1M
+BaseOutputPer1M
+BaseTotalPer1M
+DiscountPercent
+Discounted
+DiscountSource
+ZDR
+ZDRSource
+Endpoint
+```
 
 ---
 
 # No Endpoint Mode
 
-By default, the script queries individual model endpoints to obtain provider-level information.
+By default, the script queries individual provider endpoints to obtain provider-specific information.
 
-If you only want model-level pricing and do not need provider/ZDR information:
+For model-level pricing only:
 
 ```powershell
 .\providers.ps1 -NoEndpoints
 ```
 
-This mode is faster because it avoids querying every model's provider endpoints.
+This is faster because it does not query every individual endpoint.
 
-However, provider-specific filters cannot be used reliably with `-NoEndpoints`.
+However, endpoint-specific features are unavailable in this mode.
 
-Therefore, these combinations are intentionally ignored:
+The following filters cannot be reliably used with `-NoEndpoints`:
 
-```powershell
-.\providers.ps1 -NoEndpoints -ZDR
-```
-
-```powershell
-.\providers.ps1 -NoEndpoints -Providers "deepinfra"
+```text
+-ZDR
+-Providers
+-DiscountOnly
+-MinDiscount
 ```
 
 ---
 
 # Recommended Examples
 
-### Find cheap ZDR models with at least 1M context
+## Cheapest ZDR models with 1M+ context
 
 ```powershell
 .\providers.ps1 `
@@ -449,7 +612,7 @@ Therefore, these combinations are intentionally ignored:
     -SortBy Total
 ```
 
-### Find coding models with large context
+## Coding models with large context
 
 ```powershell
 .\providers.ps1 `
@@ -458,7 +621,7 @@ Therefore, these combinations are intentionally ignored:
     -SortBy Context
 ```
 
-### Find ZDR coding models
+## ZDR coding models
 
 ```powershell
 .\providers.ps1 `
@@ -468,7 +631,34 @@ Therefore, these combinations are intentionally ignored:
     -SortBy Total
 ```
 
-### Compare specific providers
+## Discounted models
+
+```powershell
+.\providers.ps1 `
+    -DiscountOnly `
+    -SortBy Discount
+```
+
+## ZDR discounted models
+
+```powershell
+.\providers.ps1 `
+    -ZDR `
+    -DiscountOnly `
+    -SortBy Discount
+```
+
+## ZDR discounted models with at least 20% discount
+
+```powershell
+.\providers.ps1 `
+    -ZDR `
+    -DiscountOnly `
+    -MinDiscount 20 `
+    -SortBy Discount
+```
+
+## Specific providers
 
 ```powershell
 .\providers.ps1 `
@@ -476,14 +666,14 @@ Therefore, these combinations are intentionally ignored:
     -SortBy Total
 ```
 
-### Export a large ZDR model list
+## Export ZDR + discounted models
 
 ```powershell
 .\providers.ps1 `
     -ZDR `
-    -MinContext 1000000 `
-    -Limit 200 `
-    -Csv ".\zdr-models.csv"
+    -DiscountOnly `
+    -MinDiscount 20 `
+    -Csv ".\zdr-discounted.csv"
 ```
 
 ---
@@ -493,13 +683,15 @@ Therefore, these combinations are intentionally ignored:
 Example:
 
 ```text
-Model                         Provider       Context     Input_M   Output_M   Total_M   ZDR
------                         --------       -------     -------   --------   -------   ---
-deepseek/deepseek-r1          DeepInfra      163840      $0.1400   $0.5500    $0.6900   YES
-qwen/qwen3-coder              Novita         1000000     $0.1800   $0.8000    $0.9800   YES
+Model                               Provider     Context     Input_M   Output_M   Total_M   Discount  Discounted  ZDR
+-----                               --------     -------     -------   --------   -------   --------  ----------   ---
+deepseek/deepseek-r1                DeepInfra    163,840     $0.1400   $0.5500    $0.6900   0.0%      NO           YES
+qwen/qwen3-coder                    Novita       1,000,000   $0.1800   $0.8000    $0.9800   0.0%      NO           YES
 ```
 
-### Context
+---
+
+## Context
 
 The model's context window in tokens.
 
@@ -509,17 +701,23 @@ For example:
 1,000,000
 ```
 
-means the model supports a context length of approximately one million tokens.
+means approximately one million tokens of context.
 
-### Input_M
+---
 
-Input price per 1 million tokens.
+## Input_M
 
-### Output_M
+Current input price per 1 million tokens.
 
-Output price per 1 million tokens.
+---
 
-### Total_M
+## Output_M
+
+Current output price per 1 million tokens.
+
+---
+
+## Total_M
 
 A simple comparison metric:
 
@@ -530,15 +728,39 @@ Total_M = Input_M + Output_M
 For example:
 
 ```text
-Input = $0.20 / 1M
+Input  = $0.20 / 1M
 Output = $0.50 / 1M
 
-Total = $0.70 / 1M
+Total  = $0.70 / 1M
 ```
 
-This is **not** a real-world usage estimate. It simply provides a convenient way to compare providers/models using the same hypothetical 1M input + 1M output workload.
+This is only a comparison metric and does not represent the actual cost of a specific workload.
 
-### ZDR
+---
+
+## Base_Input_M / Base_Output_M / Base_Total_M
+
+Estimated pre-discount pricing when an explicit provider discount is available.
+
+A dash (`-`) means no base price could be calculated.
+
+---
+
+## Discount
+
+The explicitly reported provider discount percentage.
+
+For example:
+
+```text
+40.0%
+```
+
+means the endpoint reports a 40% user-facing discount.
+
+---
+
+## Discounted
 
 Possible values:
 
@@ -548,9 +770,44 @@ NO
 UNKNOWN
 ```
 
-### ZDR_Source
+`YES` means an explicit discount was detected.
 
-Indicates how the ZDR status was determined.
+`NO` means no discount was reported.
+
+`UNKNOWN` is used when endpoint-level pricing information is unavailable, such as `-NoEndpoints`.
+
+---
+
+## Discount_Source
+
+Shows how discount information was determined.
+
+Possible values include:
+
+```text
+API: discount_to_user
+Not reported by API
+Unrecognized API value
+NoEndpoints
+```
+
+---
+
+## ZDR
+
+Possible values:
+
+```text
+YES
+NO
+UNKNOWN
+```
+
+---
+
+## ZDR_Source
+
+Shows how ZDR status was determined.
 
 Possible values include:
 
@@ -565,11 +822,9 @@ NoEndpoints
 
 # How ZDR Detection Works
 
-The script uses two mechanisms.
+The script attempts to determine ZDR using endpoint information first.
 
-## 1. API-provided information
-
-The script checks endpoint properties such as:
+It checks fields such as:
 
 ```text
 zdr
@@ -577,13 +832,9 @@ zero_data_retention
 zeroDataRetention
 ```
 
-It also checks privacy/data-retention fields where available.
+It also checks privacy/data-retention metadata when available.
 
-If the API explicitly reports ZDR status, that information takes priority.
-
-## 2. Known provider list
-
-The script also maintains a configurable list:
+If explicit endpoint information is unavailable, the script can fall back to the configurable provider list:
 
 ```powershell
 $KnownZDRProviders = @(
@@ -605,124 +856,226 @@ $KnownZDRProviders = @(
 )
 ```
 
-This list can be modified as provider policies change.
+This list can be updated as provider policies change.
 
-> **Important:** The provider list is only a convenience mechanism. Provider privacy policies can change. Always verify the current provider policy before using ZDR as a requirement for sensitive workloads.
+> **Important:** The provider list is a convenience fallback and should not be treated as a legal, contractual, or permanent privacy guarantee.
 
 ---
 
-# API Key Security
+# How Discount Detection Works
 
-Never commit your API key to Git.
+The script checks for explicit discount metadata exposed by the provider endpoint.
 
-Do **not** do this:
+The primary field currently checked is:
 
-```powershell
-$OPENROUTER_API_KEY = "sk-or-v1-your-real-key"
+```text
+discount_to_user
 ```
 
-Do not put the key in:
+For example:
 
-* `providers.ps1`
-* `README.md`
-* `.env` files committed to Git
-* screenshots
-* GitHub Issues
-* GitHub Actions logs
-* shell history shared publicly
+```text
+discount_to_user = 0.20
+```
 
-The recommended approach is to use the environment variable:
+is interpreted as:
+
+```text
+20%
+```
+
+The script does **not** infer a promotion merely because a model is inexpensive.
+
+This distinction prevents the scanner from incorrectly labelling a naturally cheap model as a promotional model.
+
+---
+
+# API
+
+The script communicates directly with the OpenRouter REST API:
+
+```text
+https://openrouter.ai/api/v1
+```
+
+The API key is passed using:
+
+```http
+Authorization: Bearer <API_KEY>
+```
+
+The script retrieves the model catalogue and then queries model-specific endpoint information.
+
+---
+
+# Performance
+
+When endpoint scanning is enabled, the script may perform many API requests because each model can have multiple provider endpoints.
+
+For example:
+
+```text
+Models
+  ↓
+Model endpoint lookup
+  ↓
+Provider endpoints
+  ↓
+Pricing / ZDR / discount information
+```
+
+For large model catalogues, this can take significantly longer than `-NoEndpoints`.
+
+Progress is displayed during scanning:
+
+```text
+Processed 25 / 120...
+Processed 50 / 120...
+Processed 75 / 120...
+```
+
+---
+
+# Error Handling
+
+Failed API requests are reported as warnings:
+
+```text
+WARNING: Request failed: ...
+```
+
+A failed endpoint normally does not stop the entire scan.
+
+The script continues with the remaining models and providers.
+
+If the API key is missing, execution stops:
+
+```text
+OPENROUTER_API_KEY is not defined.
+```
+
+---
+
+# Security
+
+Never commit API keys to Git.
+
+Recommended approach:
 
 ```powershell
 $env:OPENROUTER_API_KEY = "sk-or-v1-..."
 ```
 
-The script reads:
+Do not place the key in:
 
-```powershell
-$env:OPENROUTER_API_KEY
-```
+* `providers.ps1`
+* `README.md`
+* committed `.env` files
+* screenshots
+* GitHub Issues
+* GitHub Actions logs
+* public documentation
+* shell history that may be shared
 
-and sends it as a Bearer token to the OpenRouter API. OpenRouter's current API examples use the same environment-variable approach.
-
-If a key is accidentally committed to a public repository, revoke/rotate it immediately.
-
----
-
-# GitHub `.gitignore`
-
-If you use local configuration files, consider adding:
+Example `.gitignore`:
 
 ```gitignore
-# Secrets
 .env
 .env.*
 *.secret
-
-# Local exports
+secrets/
 *.csv
-
-# PowerShell history/logs
 *.log
 ```
 
-Never rely on `.gitignore` as a substitute for secret management. A secret that has already been committed remains in Git history even after the file is deleted.
-
----
-
-# Requirements for Running
-
-The script does not require a Python runtime, Node.js, or an OpenRouter SDK.
-
-It uses PowerShell's built-in HTTP functionality:
-
-```powershell
-Invoke-RestMethod
-```
-
-and communicates directly with the OpenRouter REST API.
+If an API key is accidentally committed to a public repository, revoke it immediately and generate a replacement key.
 
 ---
 
 # Project Structure
 
-A simple repository layout can look like:
+A simple repository layout:
 
 ```text
 .
 ├── providers.ps1
 ├── README.md
 ├── LICENSE
-└── .gitignore
+├── .gitignore
+└── imgs/
+    ├── providers_example_1.png
+    ├── providers_example_2.png
+    └── providers_example_3.png
 ```
+
+---
+
+# Screenshots
+
+## Example 1
+
+![OpenRouter Provider Scanner](./imgs/providers_example_1.png)
+
+## Example 2
+
+![OpenRouter Provider Scanner](./imgs/providers_example_2.png)
+
+## Example 3
+
+![OpenRouter Provider Scanner](./imgs/providers_example_3.png)
 
 ---
 
 # Limitations
 
-### Provider policies can change
+## Provider policies can change
 
-The ZDR provider list is manually maintained and should not be treated as an authoritative legal/privacy guarantee.
+ZDR policies and provider configurations can change over time.
 
-### API response formats can change
+The local provider list is therefore only a fallback mechanism.
 
-The script attempts to support multiple possible property names, but changes to OpenRouter's API may require updates.
+Always verify the current provider policy before processing sensitive information.
 
-### Pricing is simplified
+## API fields can change
 
-`TotalPer1M` is only:
+The script relies on fields returned by the OpenRouter API.
+
+Changes to the API response format may require script updates.
+
+## Discount information may be unavailable
+
+A result showing:
+
+```text
+Discount = 0.0%
+Discounted = NO
+```
+
+does **not necessarily prove that no promotion exists**.
+
+It means that the endpoint did not provide an explicit discount value that the script could detect.
+
+## Pricing is simplified
+
+`TotalPer1M` is calculated as:
 
 ```text
 1M input + 1M output
 ```
 
-It does not represent a specific application's actual token usage.
+This does not represent the actual cost of a production workload.
 
-### Endpoint discovery can be slow
+## Endpoint discovery can be slow
 
-When `-NoEndpoints` is not used, the script may perform many API requests because it queries individual endpoints for the models returned by OpenRouter.
+Scanning individual endpoints can require many API requests.
 
-For large model catalogs, this can take some time.
+For a fast model-level scan, use:
+
+```powershell
+.\providers.ps1 -NoEndpoints
+```
+
+Keep in mind that endpoint-specific information will then be unavailable.
 
 ---
 
@@ -735,13 +1088,14 @@ Useful contributions include:
 * Updating the known ZDR provider list
 * Improving provider detection
 * Supporting new OpenRouter API fields
+* Improving discount detection
 * Improving filtering
-* Adding additional output formats
+* Adding output formats
 * Improving performance
 * Adding tests
 * Improving documentation
 
-When modifying the ZDR provider list, please provide a reliable source for the provider's current policy.
+When updating the ZDR provider list or discount logic, please provide a reliable source for the relevant policy or API behavior.
 
 ---
 
@@ -749,15 +1103,21 @@ When modifying the ZDR provider list, please provide a reliable source for the p
 
 This project is an independent utility and is not affiliated with OpenRouter.
 
-The ZDR classification provided by this script should not be considered a legal, contractual, or privacy guarantee.
+Pricing, provider availability, model availability, ZDR policies, and discounts may change.
 
-Always verify the current provider and OpenRouter policies before processing sensitive, confidential, regulated, or personal data.
+The information returned by this script should be considered a snapshot of the data currently available through the OpenRouter API.
+
+The ZDR classification provided by this script is not a legal, contractual, or privacy guarantee.
+
+The discount information should not be treated as a guarantee of a permanent promotion.
+
+Always verify current OpenRouter and provider policies before using sensitive, confidential, regulated, or personal data.
 
 ---
 
 # License
 
-Add your preferred license here.
+Choose an appropriate open-source license for your project.
 
 For example:
 
@@ -765,23 +1125,14 @@ For example:
 MIT License
 ```
 
-If this repository is intended to be open source, consider adding a `LICENSE` file to the repository.
+If using MIT, add a `LICENSE` file containing the standard MIT License text.
 
 ---
 
-## OpenRouter
+# OpenRouter
 
-For API documentation and current provider/model information, visit:
+For current API, model, provider, pricing, and policy information:
 
-[OpenRouter](https://openrouter.ai/?utm_source=chatgpt.com)
+[OpenRouter](https://openrouter.ai/)
 
-OpenRouter's API documentation and model pages provide the current API usage, authentication, model, and provider information.
-
-
-## Screenshots CMDER
-
-![img1](./imgs/providers_example_1.png)
-
-![img2](./imgs/providers_example_2.png)
-
-![img3](./imgs/providers_example_3.png)
+---
