@@ -2,7 +2,7 @@
 .SYNOPSIS
 
     Scans OpenRouter models and provider endpoints, including
-    ZDR and provider discount information.
+    ZDR, pricing, provider discounts, and cache-read pricing.
 
 .DESCRIPTION
 
@@ -16,15 +16,22 @@
 
       - List OpenRouter models and providers
       - Compare provider pricing
+      - Show input pricing
+      - Show cache-read pricing
+      - Show output pricing
+      - Calculate normal and cached comparison totals
       - Filter by ZDR
       - Filter by provider
       - Filter by minimum context length
       - Filter by maximum input/output price
       - Filter coding-oriented models
+      - Search models by ID/name
       - Detect provider discounts when exposed by the API
       - Filter discounted endpoints
+      - Filter by minimum discount
       - Export results to CSV
-      - Sort results by price or context
+      - Sort results by price, context, or discount
+      - Optionally skip endpoint queries
 
     IMPORTANT ABOUT ZDR:
 
@@ -49,7 +56,23 @@
 
       when that field is exposed by the endpoint.
 
-      OpenRouter promotional pricing can change over time.
+      Promotional pricing can change over time.
+
+    IMPORTANT ABOUT CACHE READ:
+
+      Cache Read is treated as a separate pricing metric.
+
+      TotalPer1M:
+
+          1M normal input + 1M output
+
+      CachedTotalPer1M:
+
+          1M cached input + 1M output
+
+      CachedTotalPer1M is a comparison metric only. It does not
+      represent the actual cost of a real request unless the entire
+      1M input workload is actually served as cache hits.
 
     PARAMETERS
     ----------
@@ -104,7 +127,7 @@
 
     -SortBy
 
-        Total | Input | Output | Context | Discount
+        Total | Input | Output | Context | Discount | CachedTotal
 
     -Limit
 
@@ -143,12 +166,16 @@
 
       .\providers.ps1 -ZDR -SortBy Discount
 
+      .\providers.ps1 -ZDR -SortBy CachedTotal
+
       .\providers.ps1 -ZDR -DiscountOnly -Csv ".\zdr-discounted.csv"
 
     METRICS
     -------
 
-      TotalPer1M = 1M input + 1M output.
+      TotalPer1M = 1M normal input + 1M output.
+
+      CachedTotalPer1M = 1M cache-read input + 1M output.
 
       DiscountPercent = provider discount percentage when explicitly
       available from the API.
@@ -185,7 +212,8 @@ param(
         "Input",
         "Output",
         "Context",
-        "Discount"
+        "Discount",
+        "CachedTotal"
     )]
     [string]$SortBy = "Total",
 
@@ -259,6 +287,33 @@ function Invoke-OpenRouter {
 }
 
 # ================================================================
+# SAFE PROPERTY ACCESS
+# ================================================================
+
+function Get-SafeProperty {
+    param(
+        $Object,
+
+        [string[]]$Names
+    )
+
+    if ($null -eq $Object) {
+        return $null
+    }
+
+    foreach ($name in $Names) {
+
+        $property = $Object.PSObject.Properties[$name]
+
+        if ($null -ne $property) {
+            return $property.Value
+        }
+    }
+
+    return $null
+}
+
+# ================================================================
 # PRICE CONVERSION
 # ================================================================
 
@@ -288,30 +343,25 @@ function Convert-ToPerMillion {
 }
 
 # ================================================================
-# SAFE PROPERTY ACCESS
+# CACHE READ PRICE
 # ================================================================
 
-function Get-SafeProperty {
+function Get-CacheReadPrice {
     param(
-        $Object,
-
-        [string[]]$Names
+        $Pricing
     )
 
-    if ($null -eq $Object) {
+    if ($null -eq $Pricing) {
         return $null
     }
 
-    foreach ($name in $Names) {
+    $cacheRead = Get-SafeProperty $Pricing @(
+        "input_cache_read",
+        "cache_read",
+        "cacheRead"
+    )
 
-        $property = $Object.PSObject.Properties[$name]
-
-        if ($null -ne $property) {
-            return $property.Value
-        }
-    }
-
-    return $null
+    return Convert-ToPerMillion $cacheRead
 }
 
 # ================================================================
@@ -385,6 +435,13 @@ function Get-ZDRFromEndpoint {
             ) {
                 return $true
             }
+
+            if (
+                $text -match "retain" -or
+                $text -match "retention"
+            ) {
+                return $false
+            }
         }
     }
 
@@ -399,9 +456,6 @@ function Get-DiscountInfo {
     param(
         $Endpoint
     )
-
-    # OpenRouter may expose discount_to_user directly on the
-    # provider endpoint.
 
     $rawDiscount = Get-SafeProperty $Endpoint @(
         "discount_to_user",
@@ -452,19 +506,9 @@ function Get-DiscountInfo {
         }
     }
 
-    # Handle either:
-    #
-    #   0.20  -> 20%
-    #
-    # or:
-    #
-    #   20    -> 20%
-    #
     if ($discount -gt 1.0) {
         $discount = $discount / 100.0
     }
-
-    # Keep the value in a valid range.
 
     if ($discount -lt 0.0) {
         $discount = 0.0
@@ -491,7 +535,7 @@ function Get-DiscountInfo {
 Write-Host ""
 
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "       OpenRouter Price Scanner v2" -ForegroundColor Cyan
+Write-Host "       OpenRouter Price Scanner v3" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 Write-Host ""
@@ -536,16 +580,14 @@ Write-Host "Fetching model list..." -ForegroundColor DarkGray
 $modelsResponse = Invoke-OpenRouter "$BaseUrl/models"
 
 if (-not $modelsResponse) {
-
     Write-Error "Unable to retrieve models."
-
     exit 1
 }
 
 $Models = @($modelsResponse.data)
 
 # ================================================================
-# MODEL FILTER
+# MODEL FILTERS
 # ================================================================
 
 if ($Model) {
@@ -603,7 +645,6 @@ $index = 0
 foreach ($modelItem in $Models) {
 
     # Skip free models.
-
     if ($modelItem.id -like "*:free") {
         continue
     }
@@ -623,17 +664,38 @@ foreach ($modelItem in $Models) {
 
     if ($NoEndpoints) {
 
-        $input = Convert-ToPerMillion `
-            $modelItem.pricing.prompt
+        $modelPricing = $modelItem.pricing
 
-        $output = Convert-ToPerMillion `
-            $modelItem.pricing.completion
+        $input =
+            Convert-ToPerMillion (
+                Get-SafeProperty $modelPricing @(
+                    "prompt",
+                    "input"
+                )
+            )
 
-        if ($null -eq $input -or $null -eq $output) {
+        $cacheRead =
+            Get-CacheReadPrice $modelPricing
+
+        $output =
+            Convert-ToPerMillion (
+                Get-SafeProperty $modelPricing @(
+                    "completion",
+                    "output"
+                )
+            )
+
+        if (
+            $null -eq $input -or
+            $null -eq $output
+        ) {
             continue
         }
 
-        if ($input -gt $MaxInput -or $output -gt $MaxOutput) {
+        if (
+            $input -gt $MaxInput -or
+            $output -gt $MaxOutput
+        ) {
             continue
         }
 
@@ -649,28 +711,80 @@ foreach ($modelItem in $Models) {
             continue
         }
 
+        if ($null -ne $cacheRead) {
+
+            $cachedTotal =
+                [double]$cacheRead +
+                [double]$output
+
+            $cacheSource = "API"
+        }
+        else {
+
+            $cachedTotal = $null
+            $cacheSource = "Not reported"
+        }
+
         $Results.Add(
             [PSCustomObject]@{
-                Model              = $modelItem.id
-                Provider           = "(model default)"
-                Context            = [int64]$modelItem.context_length
+                Model =
+                    $modelItem.id
 
-                InputPer1M         = [double]$input
-                OutputPer1M        = [double]$output
-                TotalPer1M         = [double]($input + $output)
+                Provider =
+                    "(model default)"
 
-                BaseInputPer1M     = $null
-                BaseOutputPer1M    = $null
-                BaseTotalPer1M     = $null
+                Context =
+                    [int64]$modelItem.context_length
 
-                DiscountPercent    = 0.0
-                Discounted         = "UNKNOWN"
-                DiscountSource     = "NoEndpoints"
+                InputPer1M =
+                    [double]$input
 
-                ZDR                = "UNKNOWN"
-                ZDRSource          = "NoEndpoints"
+                CacheReadPer1M =
+                    if ($null -ne $cacheRead) {
+                        [double]$cacheRead
+                    }
+                    else {
+                        $null
+                    }
 
-                Endpoint           = ""
+                OutputPer1M =
+                    [double]$output
+
+                TotalPer1M =
+                    [double]($input + $output)
+
+                CachedTotalPer1M =
+                    $cachedTotal
+
+                CacheReadSource =
+                    $cacheSource
+
+                BaseInputPer1M =
+                    $null
+
+                BaseOutputPer1M =
+                    $null
+
+                BaseTotalPer1M =
+                    $null
+
+                DiscountPercent =
+                    0.0
+
+                Discounted =
+                    "UNKNOWN"
+
+                DiscountSource =
+                    "NoEndpoints"
+
+                ZDR =
+                    "UNKNOWN"
+
+                ZDRSource =
+                    "NoEndpoints"
+
+                Endpoint =
+                    ""
             }
         )
 
@@ -687,8 +801,11 @@ foreach ($modelItem in $Models) {
         continue
     }
 
-    $author = [uri]::EscapeDataString($parts[0])
-    $slug = [uri]::EscapeDataString($parts[1])
+    $author =
+        [uri]::EscapeDataString($parts[0])
+
+    $slug =
+        [uri]::EscapeDataString($parts[1])
 
     $endpointUrl =
         "$BaseUrl/models/$author/$slug/endpoints"
@@ -700,9 +817,8 @@ foreach ($modelItem in $Models) {
         continue
     }
 
-    $Endpoints = @(
-        $endpointResponse.data.endpoints
-    )
+    $Endpoints =
+        @($endpointResponse.data.endpoints)
 
     # ============================================================
     # ENDPOINT LOOP
@@ -808,6 +924,9 @@ foreach ($modelItem in $Models) {
                 )
             )
 
+        $cacheRead =
+            Get-CacheReadPrice $pricing
+
         $output =
             Convert-ToPerMillion (
                 Get-SafeProperty $pricing @(
@@ -843,7 +962,10 @@ foreach ($modelItem in $Models) {
         # Discount filter
         # --------------------------------------------------------
 
-        if ($DiscountOnly -and -not $discounted) {
+        if (
+            $DiscountOnly -and
+            -not $discounted
+        ) {
             continue
         }
 
@@ -863,6 +985,24 @@ foreach ($modelItem in $Models) {
             $output -gt $MaxOutput
         ) {
             continue
+        }
+
+        # --------------------------------------------------------
+        # Cached total
+        # --------------------------------------------------------
+
+        if ($null -ne $cacheRead) {
+
+            $cachedTotal =
+                [double]$cacheRead +
+                [double]$output
+
+            $cacheSource = "API"
+        }
+        else {
+
+            $cachedTotal = $null
+            $cacheSource = "Not reported"
         }
 
         # --------------------------------------------------------
@@ -980,11 +1120,25 @@ foreach ($modelItem in $Models) {
                 InputPer1M =
                     [double]$input
 
+                CacheReadPer1M =
+                    if ($null -ne $cacheRead) {
+                        [double]$cacheRead
+                    }
+                    else {
+                        $null
+                    }
+
                 OutputPer1M =
                     [double]$output
 
                 TotalPer1M =
                     [double]($input + $output)
+
+                CachedTotalPer1M =
+                    $cachedTotal
+
+                CacheReadSource =
+                    $cacheSource
 
                 BaseInputPer1M =
                     if ($null -ne $baseInput) {
@@ -1084,6 +1238,15 @@ switch ($SortBy) {
                 TotalPer1M
     }
 
+    "CachedTotal" {
+
+        $Sorted =
+            $Results |
+            Sort-Object `
+                @{ Expression = "CachedTotalPer1M"; Descending = $false },
+                TotalPer1M
+    }
+
     default {
 
         $Sorted =
@@ -1146,9 +1309,6 @@ $Display =
             ZDR =
                 $_.ZDR
 
-            ZDR_Source =
-                $_.ZDRSource
-
             Context =
                 "{0:N0}" -f $_.Context
 
@@ -1156,6 +1316,17 @@ $Display =
                 '$' + (
                     "{0:N4}" -f $_.InputPer1M
                 )
+
+            Cache_Read_M =
+                if ($null -ne $_.CacheReadPer1M) {
+
+                    '$' + (
+                        "{0:N4}" -f $_.CacheReadPer1M
+                    )
+                }
+                else {
+                    "-"
+                }
 
             Output_M =
                 '$' + (
@@ -1167,34 +1338,25 @@ $Display =
                     "{0:N4}" -f $_.TotalPer1M
                 )
 
+            Cached_Total_M =
+                if ($null -ne $_.CachedTotalPer1M) {
+
+                    '$' + (
+                        "{0:N4}" -f $_.CachedTotalPer1M
+                    )
+                }
+                else {
+                    "-"
+                }
+
             Discount =
                 "{0:N1}%" -f $_.DiscountPercent
 
             Discounted =
                 $_.Discounted
 
-            Base_Input_M =
-                if ($null -ne $_.BaseInputPer1M) {
-                    '$' + (
-                        "{0:N4}" -f $_.BaseInputPer1M
-                    )
-                }
-                else {
-                    "-"
-                }
-
-            Base_Output_M =
-                if ($null -ne $_.BaseOutputPer1M) {
-                    '$' + (
-                        "{0:N4}" -f $_.BaseOutputPer1M
-                    )
-                }
-                else {
-                    "-"
-                }
-
-            Discount_Source =
-                $_.DiscountSource
+            ZDR_Source =
+                $_.ZDRSource
         }
     }
 
@@ -1234,6 +1396,14 @@ Write-Host `
 
 Write-Host `
     "Discounts are only marked when explicit discount information is available from the API." `
+    -ForegroundColor DarkGray
+
+Write-Host `
+    "Cache_Read_M is a separate pricing metric and is not included in Total_M." `
+    -ForegroundColor DarkGray
+
+Write-Host `
+    "Cached_Total_M represents 1M cache-read input + 1M output and is for comparison only." `
     -ForegroundColor DarkGray
 
 Write-Host `
