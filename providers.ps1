@@ -141,6 +141,10 @@
 
         Does not query individual provider endpoints.
 
+    - IncludeFre
+
+        Shows free models.   
+
     EXAMPLES
     --------
 
@@ -169,6 +173,8 @@
       .\providers.ps1 -ZDR -SortBy CachedTotal
 
       .\providers.ps1 -ZDR -DiscountOnly -Csv ".\zdr-discounted.csv"
+
+      .\providers.ps1 -IncludeFree
 
     METRICS
     -------
@@ -206,6 +212,8 @@ param(
     [switch]$DiscountOnly,
 
     [double]$MinDiscount = 0,
+
+    [switch]$IncludeFree,
 
     [ValidateSet(
         "Total",
@@ -542,32 +550,35 @@ Write-Host ""
 
 Write-Host "Filters:" -ForegroundColor Yellow
 
-Write-Host "  ZDR:            $(if ($ZDR) { 'YES' } else { 'NO' })"
+Write-Host "  ZDR:              $(if ($ZDR) { 'YES' } else { 'NO' })"
 
 if ($Providers.Count -gt 0) {
     Write-Host "  Providers:      $($Providers -join ', ')"
 }
 else {
-    Write-Host "  Providers:      ALL"
+    Write-Host "  Providers:        ALL"
 }
 
 if ($MinContext -gt 0) {
-    Write-Host "  Min Context:    $("{0:N0}" -f $MinContext)"
+    Write-Host "  Min Context:  $("{0:N0}" -f $MinContext)"
 }
 
 if ($MaxInput -ne [double]::PositiveInfinity) {
-    Write-Host "  Max Input:      `$$MaxInput / 1M"
+    Write-Host "  Max Input:    `$$MaxInput / 1M"
 }
 
 if ($MaxOutput -ne [double]::PositiveInfinity) {
-    Write-Host "  Max Output:     `$$MaxOutput / 1M"
+    Write-Host "  Max Output:   `$$MaxOutput / 1M"
 }
 
-Write-Host "  Discount Only:  $(if ($DiscountOnly) { 'YES' } else { 'NO' })"
+Write-Host "  Discount Only:    $(if ($DiscountOnly) { 'YES' } else { 'NO' })"
 
 if ($MinDiscount -gt 0) {
-    Write-Host "  Min Discount:   $MinDiscount%"
+    Write-Host "  Min Discount:     $MinDiscount%"
 }
+
+Write-Host "  Show Free Models: $(if ($IncludeFree) { 'YES' } else { 'NO' })"
+
 
 Write-Host ""
 
@@ -624,6 +635,20 @@ if ($OnlyCoding) {
     )
 }
 
+# ================================================================
+# ALWAYS SKIP FREE MODELS
+# ================================================================
+
+if (-not $IncludeFree) {
+
+    $Models = @(
+        $Models |
+        Where-Object {
+            $_.id -notlike "*:free"
+        }
+    )
+}
+
 Write-Host `
     "Models after filters: $($Models.Count)" `
     -ForegroundColor DarkGray
@@ -643,11 +668,6 @@ $index = 0
 # ================================================================
 
 foreach ($modelItem in $Models) {
-
-    # Skip free models.
-    if ($modelItem.id -like "*:free") {
-        continue
-    }
 
     $index++
 
