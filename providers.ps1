@@ -145,52 +145,6 @@
 
         Shows free models.   
 
-    EXAMPLES
-    --------
-
-      .\providers.ps1
-
-      .\providers.ps1 -ZDR
-
-      .\providers.ps1 -ZDR -MinContext 1000000
-
-      .\providers.ps1 -DiscountOnly
-
-      .\providers.ps1 -DiscountOnly -MinDiscount 20
-
-      .\providers.ps1 -ZDR -DiscountOnly
-
-      .\providers.ps1 -ZDR -DiscountOnly -MinDiscount 20
-
-      .\providers.ps1 -ZDR -OnlyCoding -MinContext 500000
-
-      .\providers.ps1 -ZDR -Providers "deepinfra","novita"
-
-      .\providers.ps1 -ZDR -MaxInput 0.20 -MaxOutput 0.30
-
-      .\providers.ps1 -ZDR -SortBy Discount
-
-      .\providers.ps1 -ZDR -SortBy CachedTotal
-
-      .\providers.ps1 -ZDR -DiscountOnly -Csv ".\zdr-discounted.csv"
-
-      .\providers.ps1 -IncludeFree
-
-    METRICS
-    -------
-
-      TotalPer1M = 1M normal input + 1M output.
-
-      CachedTotalPer1M = 1M cache-read input + 1M output.
-
-      DiscountPercent = provider discount percentage when explicitly
-      available from the API.
-
-      Base prices are reconstructed from the discounted price when
-      possible.
-
-      These metrics are intended for comparison only.
-
 #>
 
 [CmdletBinding()]
@@ -214,6 +168,8 @@ param(
     [double]$MinDiscount = 0,
 
     [switch]$IncludeFree,
+
+    [switch]$FreeOnly,
 
     [ValidateSet(
         "Total",
@@ -371,6 +327,116 @@ function Get-CacheReadPrice {
 
     return Convert-ToPerMillion $cacheRead
 }
+
+# ================================================================
+# THROUGHPUT EXTRACTION (ADICIONADO)
+# ================================================================
+
+function Get-Throughput {
+    param(
+        $Object
+    )
+
+    if ($null -eq $Object) { return $null }
+
+    $namesPattern = "(throughput|tokens|tps|rps|tokens_per_second|tokensPerSecond|throughputTokensPerSecond)"
+
+    function Search-Obj {
+        param($o, [int]$depth = 0)
+
+        if ($null -eq $o) { return $null }
+        if ($depth -gt 8) { return $null } # evita recursão infinita
+
+        # Se for um valor simples, nada a procurar aqui
+        if ($o -is [string] -or $o -is [int] -or $o -is [double] -or $o -is [decimal]) {
+            return $null
+        }
+
+        # Itera propriedades de objetos/hashtables/PSObjects
+        foreach ($prop in $o.PSObject.Properties) {
+            $pname = $prop.Name
+            $pval  = $prop.Value
+
+            if ($pname -match $namesPattern) {
+                if ($null -ne $pval) {
+                    $normalized = Normalize-ThroughputValue -Value $pval
+                    if ($null -ne $normalized) { return $normalized }
+                    return $pval
+                }
+            }
+
+            # Se o valor for colecção, pesquisar cada item
+            if ($pval -ne $null) {
+                if ($pval -is [System.Collections.IEnumerable] -and -not ($pval -is [string])) {
+                    foreach ($item in $pval) {
+                        $found = Search-Obj $item ($depth + 1)
+                        if ($found -ne $null) { return $found }
+                    }
+                }
+                else {
+                    $found = Search-Obj $pval ($depth + 1)
+                    if ($found -ne $null) { return $found }
+                }
+            }
+        }
+
+        return $null
+    }
+
+    return Search-Obj $Object 0
+}
+
+function Normalize-ThroughputValue {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [int] -or $Value -is [double] -or $Value -is [decimal]) { return [double]$Value }
+    $s = [string]$Value
+    $clean = $s -replace "[^\d\.\-eE]", ""
+    $num = 0.0
+    if ([double]::TryParse($clean, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num)) {
+        return [double]$num
+    }
+    return $null
+}
+
+function Get-Throughput {
+    param($Object)
+    if ($null -eq $Object) { return $null }
+    $namesPattern = "(throughput|tokens|tps|rps|tokens_per_second|tokensPerSecond|throughputTokensPerSecond)"
+    function Search-Obj {
+        param($o, [int]$depth = 0)
+        if ($null -eq $o) { return $null }
+        if ($depth -gt 8) { return $null }
+        if ($o -is [string] -or $o -is [int] -or $o -is [double] -or $o -is [decimal]) { return $null }
+        foreach ($prop in $o.PSObject.Properties) {
+            $pname = $prop.Name
+            $pval  = $prop.Value
+            if ($pname -match $namesPattern) {
+                if ($null -ne $pval) {
+                    $normalized = Normalize-ThroughputValue -Value $pval
+                    if ($null -ne $normalized) { return $normalized }
+                    return $pval
+                }
+            }
+            if ($pval -ne $null) {
+                if ($pval -is [System.Collections.IEnumerable] -and -not ($pval -is [string])) {
+                    foreach ($item in $pval) {
+                        $found = Search-Obj $item ($depth + 1)
+                        if ($found -ne $null) { return $found }
+                    }
+                }
+                else {
+                    $found = Search-Obj $pval ($depth + 1)
+                    if ($found -ne $null) { return $found }
+                }
+            }
+        }
+        return $null
+    }
+    return Search-Obj $Object 0
+}
+
+
 
 # ================================================================
 # ZDR PROVIDER LIST CHECK
@@ -577,7 +643,7 @@ if ($MinDiscount -gt 0) {
     Write-Host "  Min Discount:     $MinDiscount%"
 }
 
-Write-Host "  Show Free Models: $(if ($IncludeFree) { 'YES' } else { 'NO' })"
+Write-Host "  Free Models:      $(if ($FreeOnly) { 'ONLY' } elseif ($IncludeFree) { 'YES' } else { 'NO' })"
 
 
 Write-Host ""
@@ -636,10 +702,20 @@ if ($OnlyCoding) {
 }
 
 # ================================================================
-# ALWAYS SKIP FREE MODELS
+# FREE MODEL FILTERS
 # ================================================================
 
-if (-not $IncludeFree) {
+if ($FreeOnly) {
+
+    $Models = @(
+        $Models |
+        Where-Object {
+            $_.id -like "*:free"
+        }
+    )
+
+}
+elseif (-not $IncludeFree) {
 
     $Models = @(
         $Models |
@@ -745,6 +821,12 @@ foreach ($modelItem in $Models) {
             $cacheSource = "Not reported"
         }
 
+        # tentar extrair throughput do modelItem ou do pricing do modelo
+        $throughput = Get-Throughput $modelItem
+        if ($null -eq $throughput -and $modelItem.pricing) {
+            $throughput = Get-Throughput $modelItem.pricing
+        }
+
         $Results.Add(
             [PSCustomObject]@{
                 Model =
@@ -756,8 +838,16 @@ foreach ($modelItem in $Models) {
                 Context =
                     [int64]$modelItem.context_length
 
+                Throughput =
+                    if ($throughput) {
+                        [double]$throughput
+                    }
+                    else {
+                        $null
+                    }
+
                 InputPer1M =
-                    [double]$input
+                    [double]$input    
 
                 CacheReadPer1M =
                     if ($null -ne $cacheRead) {
@@ -805,6 +895,7 @@ foreach ($modelItem in $Models) {
 
                 Endpoint =
                     ""
+                    
             }
         )
 
@@ -845,6 +936,7 @@ foreach ($modelItem in $Models) {
     # ============================================================
 
     foreach ($endpoint in $Endpoints) {
+
 
         # --------------------------------------------------------
         # Provider information
@@ -1122,6 +1214,52 @@ foreach ($modelItem in $Models) {
             )
 
         # --------------------------------------------------------
+        # Extract throughput (ADICIONADO): endpoint -> pricing -> provider_info -> model
+        # --------------------------------------------------------
+        $throughput = $null
+
+        $tpBlock = Get-SafeProperty $endpoint @("throughput_last_30m","throughput_last_5m","throughput")
+        if ($tpBlock) {
+            $p50 = Get-SafeProperty $tpBlock @("p50","median","p50_ms")
+            if ($null -ne $p50) {
+                if ($p50 -is [System.Management.Automation.PSObject] -or $p50 -is [hashtable]) {
+                    $p50 = Get-SafeProperty $p50 @("value","val")
+                }
+                $throughput = Normalize-ThroughputValue -Value $p50
+                $throughputSource = "throughput_last_* .p50"
+            }
+        }
+
+        if ($null -eq $throughput) {
+            $throughput = Get-SafeProperty $endpoint @("throughput","tokens_per_second","tokensPerSecond","tps","throughput_last_30m")
+            if ($null -ne $throughput) { $throughput = Normalize-ThroughputValue -Value $throughput; $throughputSource = "endpoint direct" }
+        }
+        if ($null -eq $throughput -and $pricing) {
+            $throughput = Get-SafeProperty $pricing @("throughput","tokens_per_second","tokensPerSecond","tps")
+            if ($null -ne $throughput) { $throughput = Normalize-ThroughputValue -Value $throughput; $throughputSource = "pricing" }
+        }
+        if ($null -eq $throughput -and $endpoint.provider_info) {
+            $throughput = Get-SafeProperty $endpoint.provider_info @("throughput","tokens_per_second","tokensPerSecond","tps")
+            if ($null -ne $throughput) { $throughput = Normalize-ThroughputValue -Value $throughput; $throughputSource = "provider_info" }
+        }
+
+        if ($null -eq $throughput) {
+            $throughput = Get-Throughput $endpoint
+            if ($null -ne $throughput) { $throughputSource = "recursive endpoint search" }
+            else {
+                $throughput = Get-Throughput $modelItem
+                if ($null -ne $throughput) { $throughputSource = "recursive modelItem search" }
+            }
+        }
+
+        if ($null -ne $throughput) {
+            $num = 0.0
+            $ok = [double]::TryParse([string]$throughput, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num)
+            if ($ok) { $throughput = [double]$num }
+        }
+
+
+        # --------------------------------------------------------
         # Add result
         # --------------------------------------------------------
 
@@ -1136,6 +1274,14 @@ foreach ($modelItem in $Models) {
 
                 Context =
                     [int64]$modelItem.context_length
+
+                Throughput =
+                    if ($throughput) {
+                        [double]$throughput
+                    }
+                    else {
+                        $null
+                    }
 
                 InputPer1M =
                     [double]$input
@@ -1255,7 +1401,7 @@ switch ($SortBy) {
             $Results |
             Sort-Object `
                 @{ Expression = "DiscountPercent"; Descending = $true },
-                TotalPer1M
+                @{ Expression = "TotalPer1M"; Descending = $false }
     }
 
     "CachedTotal" {
@@ -1264,7 +1410,7 @@ switch ($SortBy) {
             $Results |
             Sort-Object `
                 @{ Expression = "CachedTotalPer1M"; Descending = $false },
-                TotalPer1M
+                @{ Expression = "TotalPer1M"; Descending = $false }
     }
 
     default {
@@ -1273,159 +1419,78 @@ switch ($SortBy) {
             $Results |
             Sort-Object `
                 TotalPer1M,
-                OutputPer1M
+                InputPer1M
     }
 }
 
+# apply limit
+$Final = $Sorted | Select-Object -First $Limit
+
+# output
+if ($Csv) {
+    $Final | Export-Csv -Path $Csv -NoTypeInformation -Encoding UTF8
+    Write-Host "Exported $($Final.Count) rows to $Csv"
+}
+else {
+    $Final | Format-Table -AutoSize
+}
+
 # ================================================================
-# LIMIT
+# FOOTER / SUMMARY
 # ================================================================
 
-$Sorted = @(
-    $Sorted |
-    Select-Object -First $Limit
-)
+# número total de resultados antes do limite
+$TotalResults = $Results.Count
 
-# ================================================================
-# RESULTS HEADER
-# ================================================================
+# número final após ordenação e limite
+$Shown = $Final.Count
+
+Write-Host ""
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host "Summary" -ForegroundColor Cyan
+Write-Host "==============================================" -ForegroundColor Cyan
+
+Write-Host ("Total endpoints found: {0}" -f $TotalResults) -ForegroundColor Yellow
+Write-Host ("Endpoints shown (limit {0}): {1}" -f $Limit, $Shown) -ForegroundColor Yellow
+
+# contar ZDR / discounted
+$zdrCount = ($Results | Where-Object { $_.ZDR -eq "YES" }).Count
+$discountCount = ($Results | Where-Object { $_.Discounted -eq "YES" }).Count
+
+Write-Host ("ZDR endpoints found: {0}" -f $zdrCount) -ForegroundColor Green
+Write-Host ("Discounted endpoints found: {0}" -f $discountCount) -ForegroundColor Green
+
+# mostrar menor/maior throughput se disponível (numérico)
+$numericThroughputs = $Results | Where-Object { $_.Throughput -ne $null -and ($_.Throughput -is [double]) } | Select-Object -ExpandProperty Throughput
+
+if ($numericThroughputs.Count -gt 0) {
+    $minT = ($numericThroughputs | Measure-Object -Minimum).Minimum
+    $maxT = ($numericThroughputs | Measure-Object -Maximum).Maximum
+    Write-Host ("Throughput (min..max): {0} .. {1} tokens/sec" -f $minT, $maxT) -ForegroundColor Cyan
+}
+else {
+    Write-Host "Throughput: no numeric values reported" -ForegroundColor DarkGray
+}
 
 Write-Host ""
 
-Write-Host "==============================================" -ForegroundColor Green
+# Avisos e notas
+Write-Host "Notes:" -ForegroundColor Magenta
+Write-Host " - Prices and discounts are taken from the API in real time; verify provider pages for promotions." -ForegroundColor DarkGray
+Write-Host " - ZDR detection uses endpoint fields and a provider list; always confirm provider policy before sending sensitive data." -ForegroundColor DarkGray
 
-Write-Host `
-    "Results: $($Sorted.Count)" `
-    -ForegroundColor Green
-
-Write-Host "==============================================" -ForegroundColor Green
+# Se o utilizador pediu CSV mas já foi exportado, a mensagem já foi mostrada.
+if ($Csv -and (Test-Path $Csv)) {
+    Write-Host ("CSV exported to: {0}" -f $Csv) -ForegroundColor Green
+}
 
 Write-Host ""
+Write-Host "Done." -ForegroundColor Cyan
 
-if ($Sorted.Count -eq 0) {
-
-    Write-Warning `
-        "No model/provider matches the specified filters."
-
+# Exit code: 0 success, 1 if no results
+if ($TotalResults -eq 0) {
+    exit 1
+}
+else {
     exit 0
 }
-
-# ================================================================
-# DISPLAY
-# ================================================================
-
-$Display =
-    $Sorted |
-    ForEach-Object {
-
-        [PSCustomObject]@{
-
-            Model =
-                $_.Model
-
-            Provider =
-                $_.Provider
-
-            ZDR =
-                $_.ZDR
-
-            Context =
-                "{0:N0}" -f $_.Context
-
-            Input_M =
-                '$' + (
-                    "{0:N4}" -f $_.InputPer1M
-                )
-
-            Cache_Read_M =
-                if ($null -ne $_.CacheReadPer1M) {
-
-                    '$' + (
-                        "{0:N4}" -f $_.CacheReadPer1M
-                    )
-                }
-                else {
-                    "-"
-                }
-
-            Output_M =
-                '$' + (
-                    "{0:N4}" -f $_.OutputPer1M
-                )
-
-            Total_M =
-                '$' + (
-                    "{0:N4}" -f $_.TotalPer1M
-                )
-
-            Cached_Total_M =
-                if ($null -ne $_.CachedTotalPer1M) {
-
-                    '$' + (
-                        "{0:N4}" -f $_.CachedTotalPer1M
-                    )
-                }
-                else {
-                    "-"
-                }
-
-            Discount =
-                "{0:N1}%" -f $_.DiscountPercent
-
-            Discounted =
-                $_.Discounted
-
-            ZDR_Source =
-                $_.ZDRSource
-        }
-    }
-
-$Display |
-    Format-Table -AutoSize -Wrap
-
-# ================================================================
-# CSV EXPORT
-# ================================================================
-
-if ($Csv) {
-
-    $Sorted |
-        Export-Csv `
-            -Path $Csv `
-            -NoTypeInformation `
-            -Encoding UTF8
-
-    Write-Host ""
-
-    Write-Host `
-        "CSV saved to:" `
-        -ForegroundColor Green
-
-    Write-Host $Csv
-}
-
-# ================================================================
-# FOOTER
-# ================================================================
-
-Write-Host ""
-
-Write-Host `
-    "NOTE: ZDR depends on the provider's current policy." `
-    -ForegroundColor DarkGray
-
-Write-Host `
-    "Discounts are only marked when explicit discount information is available from the API." `
-    -ForegroundColor DarkGray
-
-Write-Host `
-    "Cache_Read_M is a separate pricing metric and is not included in Total_M." `
-    -ForegroundColor DarkGray
-
-Write-Host `
-    "Cached_Total_M represents 1M cache-read input + 1M output and is for comparison only." `
-    -ForegroundColor DarkGray
-
-Write-Host `
-    "Verify current OpenRouter/provider pricing and privacy policies before using sensitive data." `
-    -ForegroundColor DarkGray
